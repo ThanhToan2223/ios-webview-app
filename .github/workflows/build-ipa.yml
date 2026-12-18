@@ -1,0 +1,197 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      website_url:
+        description: "URL trang web muốn mở (để trống sẽ dùng URL trong Sources/AppConfig.swift)"
+        required: false
+        default: ""
+      app_name:
+        description: "Tên hiển thị của app trên iPhone (ví dụ: My Shop)"
+        required: false
+        default: ""
+      bundle_id:
+        description: "Bundle ID (ví dụ: com.tenban.mywebapp)"
+        required: false
+        default: ""
+      lock_single_website:
+        description: "Khóa cố định 1 website (ẩn thanh điều hướng & nút Cài đặt)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Apply custom build inputs (if provided)
+        env:
+          INPUT_URL: ${{ github.event.inputs.website_url }}
+          INPUT_APP_NAME: ${{ github.event.inputs.app_name }}
+          INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+          INPUT_LOCK_MODE: ${{ github.event.inputs.lock_single_website }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          cfg_path = pathlib.Path("Sources/AppConfig.swift")
+          yml_path = pathlib.Path("project.yml")
+
+          cfg = cfg_path.read_text(encoding="utf-8")
+          yml = yml_path.read_text(encoding="utf-8")
+
+          def swift_escape(s: str) -> str:
+              return s.replace("\\", "\\\\").replace('"', '\\"')
+
+          url = os.environ.get("INPUT_URL", "").strip()
+          if url:
+              cfg = re.sub(
+                  r'static let defaultURLString = ".*?"',
+                  f'static let defaultURLString = "{swift_escape(url)}"',
+                  cfg,
+                  count=1,
+              )
+
+          app_name = os.environ.get("INPUT_APP_NAME", "").strip()
+          if app_name:
+              cfg = re.sub(
+                  r'static let appTitle = ".*?"',
+                  f'static let appTitle = "{swift_escape(app_name)}"',
+                  cfg,
+                  count=1,
+              )
+              safe_yaml_name = app_name.replace('"', '\\"')
+              yml = re.sub(
+                  r'APP_DISPLAY_NAME:\s*".*?"',
+                  f'APP_DISPLAY_NAME: "{safe_yaml_name}"',
+                  yml,
+                  count=1,
+              )
+
+          bundle_id = os.environ.get("INPUT_BUNDLE_ID", "").strip()
+          if bundle_id:
+              yml = re.sub(
+                  r'PRODUCT_BUNDLE_IDENTIFIER:\s*\S+',
+                  f'PRODUCT_BUNDLE_IDENTIFIER: {bundle_id}',
+                  yml,
+                  count=1,
+              )
+
+          lock_mode = os.environ.get("INPUT_LOCK_MODE", "").strip().lower()
+          if lock_mode == "true":
+              cfg = re.sub(
+                  r'static let lockSingleWebsiteMode = (?:true|false)',
+                  'static let lockSingleWebsiteMode = true',
+                  cfg,
+                  count=1,
+              )
+
+          cfg_path.write_text(cfg, encoding="utf-8")
+          yml_path.write_text(yml, encoding="utf-8")
+          print("Config updated successfully.")
+          PY
+
+      - name: Ensure AppIcon.png exists
+        run: |
+          python3 - <<'PY'
+          import math, struct, zlib, pathlib
+
+          out = pathlib.Path("Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png")
+          if out.exists():
+              print("Using existing AppIcon.png")
+              raise SystemExit(0)
+
+          w, h = 1024, 1024
+          cx, cy = w / 2.0, h / 2.0
+          rows = []
+          for y in range(h):
+              row = bytearray([0])
+              ny = y / (h - 1.0)
+              for x in range(w):
+                  nx = x / (w - 1.0)
+                  r = int(14 + (94 - 14) * (0.6 * nx + 0.4 * ny))
+                  g = int(132 + (74 - 132) * (0.4 * nx + 0.6 * ny))
+                  b = int(255 + (235 - 255) * (0.5 * nx + 0.5 * ny))
+                  dx, dy = x - cx, y - cy
+                  dist = math.hypot(dx, dy)
+                  rad, thick = 290.0, 22.0
+                  on_shape = abs(dist - rad) <= thick
+                  if not on_shape and dist <= rad:
+                      if abs(dy) <= thick * 0.78 or abs(abs(dy) - 135.0) <= thick * 0.68 or abs(dx) <= thick * 0.78:
+                          on_shape = True
+                      else:
+                          ed = math.hypot(dx / (rad * 0.52), dy / rad)
+                          if abs(ed - 1.0) <= (thick * 0.85) / (rad * 0.52):
+                              on_shape = True
+                  if on_shape:
+                      r, g, b = 255, 255, 255
+                  row.extend((r, g, b))
+              rows.append(bytes(row))
+
+          def chunk(tag, data):
+              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+
+          ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_bytes(png)
+          print("Generated default AppIcon.png:", len(png), "bytes")
+          PY
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build unsigned iOS .app (ARM64)
+        run: |
+          xcodebuild \
+            -project WebViewApp.xcodeproj \
+            -scheme WebViewApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package .ipa
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/WebViewApp.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built .app bundle not found at $APP_PATH"
+            exit 1
+          fi
+
+          rm -rf build/ipa build/WebViewApp.ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/WebViewApp.app
+
+          echo "Verifying Mach-O ARM64 executable:"
+          file "build/ipa/Payload/WebViewApp.app/WebViewApp"
+
+          (cd build/ipa && zip -r -q ../WebViewApp.ipa Payload)
+          ls -lh build/WebViewApp.ipa
+
+      - name: Upload WebViewApp.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebViewApp-IPA
+          path: build/WebViewApp.ipa
+          retention-days: 30
